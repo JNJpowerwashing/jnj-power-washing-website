@@ -34,3 +34,4 @@ Preserved six existing service/contact paths and homepage; added service areas, 
 - Actual J&J fence and deck photo pairs plus original house and concrete comparisons in a keyboard-accessible results explorer.
 - Multi-service project estimator: sum standard house, concrete and fence estimates using the existing rate rules, identify custom quotes for deck work and larger homes, and transfer an itemized list into the contact email draft.
 - The preview does not send emails automatically. No marketing claims, prices, or external account settings changed. The new builder is entirely browser-local; no customer data is stored.
+Cloudflare deployment test.
