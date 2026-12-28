@@ -66,55 +66,111 @@ function validate(data) {
   return clean;
 }
 
+// Never log request/response objects, arbitrary exception text or binding values.
+const providerCodes = new Set([
+  "missing_api_key", "invalid_api_key", "restricted_api_key", "validation_error",
+  "invalid_from_address", "invalid_to_address", "missing_required_field",
+  "rate_limit_exceeded", "daily_quota_exceeded", "monthly_quota_exceeded",
+  "invalid_idempotent_request", "concurrent_idempotent_requests", "application_error"
+]);
+
 async function submit(request, env) {
-  if (request.method !== "POST") return reply(405, "method");
-  if (request.headers.get("origin") !== new URL(request.url).origin) return reply(403, "origin");
-  if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json")
-    return reply(415, "format");
-  const to = recipients(env.ESTIMATE_TO);
-  const testing = /@resend\.dev$/i.test(env.ESTIMATE_FROM);
-  if (!env.RESEND_API_KEY || !mailbox(env.ESTIMATE_FROM) || !to.length ||
-      (testing && to.length !== 1) ||
-      !env.ESTIMATE_LIMIT) return reply(503, "unavailable");
-
-  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-  const limit = await env.ESTIMATE_LIMIT.limit({key: ip});
-  if (!limit.success) return reply(429, "limit");
-
-  let data;
-  try {
-    data = validate(await readForm(request));
-  } catch (error) {
-    return reply(error === 413 ? 413 : 400, "invalid");
+  let stage = "request";
+  let providerStatus;
+  function log(reason, status, providerCode) {
+    const event = {event: "estimate", stage, reason, status, providerStatus, providerCode};
+    try {
+      if (status >= 500) console.error(event);
+      else if (status >= 400) console.warn(event);
+      else console.log(event);
+    } catch { /* Logging must not affect delivery or retry behavior. */ }
   }
-  if (!data) return reply(422, "invalid");
+  function finish(status, reason, error, providerCode) {
+    log(reason, status, providerCode);
+    return reply(status, error);
+  }
+  try {
+    if (request.method !== "POST") return finish(405, "method", "method");
+    if (request.headers.get("origin") !== new URL(request.url).origin)
+      return finish(403, "origin_mismatch", "origin");
+    if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json")
+      return finish(415, "content_type", "format");
 
-  const message = JSON.stringify({
-    from: env.ESTIMATE_FROM, to, reply_to: data.email,
-    subject: "Free estimate request",
-    text: [
-      "Name: " + data.name, "Phone: " + data.phone, "Email: " + data.email,
-      "Property / city: " + data.property, "Service: " + data.service,
-      "Details: " + data.details
-    ].join("\n")
-  });
-  // Same normalized email, same Resend idempotency key across retries and isolates.
-  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(message));
-  const key = Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, "0")).join("");
-  const response = await fetch("https://api.resend.com/emails", {
-    method: "POST", redirect: "error", signal: AbortSignal.timeout(10000),
-    headers: {
-      Authorization: "Bearer " + env.RESEND_API_KEY,
-      "Content-Type": "application/json",
-      "Idempotency-Key": "estimate/" + key
-    },
-    body: message
-  });
-  if (!response.ok) return reply(502, "not_confirmed");
-  const result = await response.json();
-  if (typeof result?.id !== "string" || !result.id.trim() || result.error)
-    return reply(502, "not_confirmed");
-  return reply(200);
+    stage = "configuration";
+    if (!env.RESEND_API_KEY) return finish(503, "missing_key", "unavailable");
+    if (typeof env.RESEND_API_KEY !== "string" || !/^[!-~]+$/.test(env.RESEND_API_KEY))
+      return finish(503, "invalid_key_format", "unavailable");
+    if (!mailbox(env.ESTIMATE_FROM)) return finish(503, "invalid_sender", "unavailable");
+    const to = recipients(env.ESTIMATE_TO);
+    if (!to.length) return finish(503, "invalid_recipients", "unavailable");
+    if (/@resend\.dev$/i.test(env.ESTIMATE_FROM) && to.length !== 1)
+      return finish(503, "test_recipient_count", "unavailable");
+    if (typeof env.ESTIMATE_LIMIT?.limit !== "function")
+      return finish(503, "invalid_limiter", "unavailable");
+
+    stage = "rate_limit";
+    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+    const limit = await env.ESTIMATE_LIMIT.limit({key: ip});
+    if (typeof limit?.success !== "boolean") return finish(503, "bad_result", "unavailable");
+    if (!limit.success) return finish(429, "limited", "limit");
+
+    stage = "body";
+    const input = await readForm(request);
+    stage = "validation";
+    if (input?.website !== "") return finish(422, "honeypot", "invalid");
+    const data = validate(input);
+    if (!data) return finish(422, "fields", "invalid");
+
+    stage = "message";
+    const message = JSON.stringify({
+      from: env.ESTIMATE_FROM, to, reply_to: data.email,
+      subject: "Free estimate request",
+      text: [
+        "Name: " + data.name, "Phone: " + data.phone, "Email: " + data.email,
+        "Property / city: " + data.property, "Service: " + data.service,
+        "Details: " + data.details
+      ].join("\n")
+    });
+    // Same normalized email, same Resend idempotency key across retries and isolates.
+    stage = "idempotency";
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(message));
+    const key = Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, "0")).join("");
+    stage = "resend_request";
+    const signal = AbortSignal.timeout(10000);
+    log("dispatch");
+    const response = await fetch("https://api.resend.com/emails", {
+      method: "POST", redirect: "error", signal,
+      headers: {
+        Authorization: "Bearer " + env.RESEND_API_KEY,
+        "Content-Type": "application/json",
+        "Idempotency-Key": "estimate/" + key
+      },
+      body: message
+    });
+    providerStatus = response.status;
+    stage = "resend_response";
+    if (!response.ok) {
+      // Only include known error categories. Messages may contain private addresses.
+      let code = "unknown";
+      try {
+        const body = await response.json();
+        if (providerCodes.has(body?.name)) code = body.name;
+      } catch { /* A gateway may return a non-JSON error. */ }
+      return finish(502, "rejected", "not_confirmed", code);
+    }
+    stage = "resend_decode";
+    const result = await response.json();
+    if (typeof result?.id !== "string" || !result.id.trim() || result.error)
+      return finish(502, "missing_confirmation", "not_confirmed");
+    return finish(200, "accepted");
+  } catch (error) {
+    if (stage === "body")
+      return error === 413 ? finish(413, "too_large", "invalid") : finish(400, "unreadable", "invalid");
+    const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError";
+    const reason = timedOut ? "timeout" : stage === "resend_decode" && error instanceof SyntaxError
+      ? "invalid_json" : "exception";
+    return finish(503, reason, "not_confirmed");
+  }
 }
 
 export default {
@@ -122,11 +178,6 @@ export default {
     const path = new URL(request.url).pathname;
     if (!path.startsWith("/api/")) return env.ASSETS.fetch(request);
     if (path !== "/api/estimate") return reply(404, "unknown");
-    try {
-      return await submit(request, env);
-    } catch {
-      // Never return provider diagnostics or customer information.
-      return reply(503, "not_confirmed");
-    }
+    return submit(request, env);
   }
 };

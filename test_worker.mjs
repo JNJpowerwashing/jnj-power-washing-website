@@ -104,3 +104,66 @@ test("reject malformed lists and multiple test destinations before any provider 
     ESTIMATE_TO:"a@example.test,b@example.test"})).status,503);
   assert.equal(api.mock.callCount(),0);
 });
+
+function captureDiagnostics(t) {
+  const logs = [];
+  for (const method of ["log", "warn", "error"])
+    t.mock.method(console, method, (...args) => logs.push(JSON.parse(JSON.stringify(args))));
+  return logs;
+}
+
+test("configuration and limiter diagnostics identify pre-dispatch failures", async t => {
+  const logs = captureDiagnostics(t);
+  const api = t.mock.method(globalThis, "fetch", () => { throw Error("unexpected"); });
+  for (const [changes, reason] of [
+    [{RESEND_API_KEY:undefined}, "missing_key"],
+    [{RESEND_API_KEY:"mock-only\n"}, "invalid_key_format"],
+    [{ESTIMATE_FROM:"Bad sender"}, "invalid_sender"],
+    [{ESTIMATE_TO:"recipient@example.test,"}, "invalid_recipients"],
+    [{ESTIMATE_FROM:"onboarding@resend.dev", ESTIMATE_TO:"a@example.test,b@example.test"}, "test_recipient_count"],
+    [{ESTIMATE_LIMIT:{}}, "invalid_limiter"],
+    [{ESTIMATE_LIMIT:{limit:async()=>({})}}, "bad_result"],
+    [{ESTIMATE_LIMIT:{limit:async()=>{throw Error(sample.email);}}}, "exception"]
+  ]) {
+    const res = await send(sample, changes);
+    assert.equal(res.status,503);
+    const stage = ["exception","bad_result"].includes(reason) ? "rate_limit" : "configuration";
+    assert.deepEqual(logs.splice(0), [[{event:"estimate",stage,reason,status:503}]]);
+  }
+  assert.equal(api.mock.callCount(),0);
+});
+
+test("no private data or arbitrary provider strings enter logs or returned errors", async t => {
+  const logs = captureDiagnostics(t);
+  const secret = JSON.stringify([env, sample, "192.0.2.1"]);
+  const api = t.mock.method(globalThis, "fetch", async () => { throw Error(secret); });
+  const fixtures = [
+    [()=>{throw Error(secret);}, "resend_request","exception",503],
+    [()=>{throw new DOMException(secret,"TimeoutError");}, "resend_request","timeout",503],
+    [()=>Response.json({name:secret,message:secret},{status:403}),"resend_response","rejected",502,403,"unknown"],
+    [()=>Response.json({name:"invalid_api_key",message:secret},{status:401}),"resend_response","rejected",502,401,"invalid_api_key"],
+    [()=>new Response("bad json"),"resend_decode","invalid_json",503,200],
+    [()=>Response.json({error:secret}),"resend_decode","missing_confirmation",502,200],
+    [()=>Response.json({id:secret}),"resend_decode","accepted",200,200]
+  ];
+  for (const [fake,stage,reason,status,providerStatus,providerCode] of fixtures) {
+    api.mock.mockImplementation(async () => fake());
+    const response = await send(sample,{}, {headers:{origin,"content-type":"application/json","CF-Connecting-IP":"192.0.2.1"}});
+    assert.deepEqual(await response.json(),status===200 ? {accepted:true} : {error:"not_confirmed"});
+    const terminal = {event:"estimate",stage,reason,status};
+    if (providerStatus) terminal.providerStatus=providerStatus;
+    if (providerCode) terminal.providerCode=providerCode;
+    assert.deepEqual(logs.splice(0),[[{event:"estimate",stage:"resend_request",reason:"dispatch"}],[terminal]]);
+  }
+});
+
+test("origin, invalid body, honeypot and field diagnostics are distinct", async t => {
+  const logs = captureDiagnostics(t);
+  const api = t.mock.method(globalThis,"fetch",()=>{ throw Error("unexpected"); });
+  await send(sample,{}, {headers:{origin:"https://other.test"}});
+  await send(sample,{}, {body:"{"});
+  await send({...sample,website:"bot"});
+  await send({...sample,phone:"bad"});
+  assert.deepEqual(logs.map(([x])=>x.reason),["origin_mismatch","unreadable","honeypot","fields"]);
+  assert.equal(api.mock.callCount(),0);
+});

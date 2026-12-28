@@ -4,6 +4,16 @@
   "compatibility_date": "2026-12-26",
   "keep_vars": true,
   "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "persist": true,
+      "invocation_logs": false
+    },
+    "traces": { "enabled": false }
+  },
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
