@@ -24,3 +24,7 @@ for path in dist.rglob("*"):
 for asset in ("style.css", "estimate.js", "project-builder.js"):
     assert (root/"src"/asset).read_bytes() == (dist/"assets"/asset).read_bytes()
 print("PASS: Worker target, dashboard variable retention setting, bindings, preview protections and assets.")
+obs = config["observability"]
+assert obs["enabled"] and not obs["traces"]["enabled"]
+assert obs["logs"] == dict(enabled=True, head_sampling_rate=1, persist=True, invocation_logs=False)
+print("PASS: persistent application logs, full sampling, automatic invocation logs and tracing disabled.")
